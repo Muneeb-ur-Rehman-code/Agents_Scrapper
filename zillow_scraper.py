@@ -22,6 +22,7 @@ from __future__ import annotations
 #     <nav role="navigation" aria-label="Agent pages">.
 # ============================================================
 
+import os
 import time
 import random
 import logging
@@ -87,6 +88,7 @@ def _touch_run_progress(
 # One bad profile must not freeze the run.
 _PROFILE_ATTEMPT_SECS = 30   # max wait per open attempt on profile tab
 _PROFILE_MAX_ATTEMPTS = 2    # close + reopen once, then skip agent
+_PROFILE_SAME_TAB = os.getenv("ZILLOW_PROFILE_SAME_TAB", "1") != "0"  # open profiles in the results tab
 
 
 def _agent_details_usable(data: dict | None) -> bool:
@@ -665,7 +667,67 @@ def scrape_selected_profiles(
         except Exception:
             _recover_main()
 
+    same_tab = [False]  # True while the current profile is open in the results tab
+
+    def _open_profile_same_tab(url: str) -> bool:
+        """Click the agent's card link in the SAME tab (a real navigation with a
+        referer, like a person clicking), instead of a fresh window.open tab."""
+        try:
+            key = url.split("?")[0].rstrip("/").lower()
+            clicked = driver.execute_script(
+                """
+                const key = arguments[0];
+                for (const a of document.querySelectorAll("a[href*='/profile/']")) {
+                    const h = (a.href || '').split('?')[0].replace(/\\/+$/, '').toLowerCase();
+                    if (h === key) {
+                        a.removeAttribute('target');
+                        a.scrollIntoView({block: 'center'});
+                        a.click();
+                        return true;
+                    }
+                }
+                return false;
+                """,
+                key,
+            )
+            if not clicked:
+                return False
+            end = time.time() + 10
+            while time.time() < end:
+                if "/profile/" in (driver.current_url or ""):
+                    same_tab[0] = True
+                    return True
+                time.sleep(0.3)
+            return False
+        except Exception as e:
+            logger.warning("   ⚠️  Same-tab profile open failed (%s)", e)
+            return False
+
+    def _leave_profile_same_tab() -> None:
+        """Return the results tab to the results page after a same-tab profile."""
+        same_tab[0] = False
+        try:
+            driver.back()
+            human_sleep(0.8, 1.4)
+            if "/profile/" in (driver.current_url or "") or not _results_visible(driver):
+                if results_url:
+                    driver.get(results_url)
+                    human_sleep(0.8, 1.4)
+            if is_captcha_present(driver):
+                check_and_handle_captcha(
+                    driver, context="zillow_results_after_profile", max_attempts=2
+                )
+        except Exception as e:
+            logger.warning("   ⚠️  Could not leave profile tab cleanly: %s", e)
+
     def _open_profile_tab(url: str) -> bool:
+        same_tab[0] = False
+        if _PROFILE_SAME_TAB:
+            human_sleep(2.0, 4.5)  # unhurried, human pacing between agents
+            if _open_profile_same_tab(url):
+                return True
+            if "/profile/" in (driver.current_url or ""):
+                _leave_profile_same_tab()
         try:
             driver.execute_script("window.open(arguments[0], '_blank');", url)
             driver.switch_to.window(driver.window_handles[-1])
@@ -768,10 +830,13 @@ def scrape_selected_profiles(
                 logger.warning(f"      ⚠️  Profile attempt error: {e}")
                 details = None
 
-            try:
-                driver.close()
-            except Exception:
-                logger.warning("      ⚠️  Could not close profile tab")
+            if same_tab[0]:
+                _leave_profile_same_tab()
+            else:
+                try:
+                    driver.close()
+                except Exception:
+                    logger.warning("      ⚠️  Could not close profile tab")
 
             if not _recover_main():
                 return details if _agent_details_usable(details) else None
