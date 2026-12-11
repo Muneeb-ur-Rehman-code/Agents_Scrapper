@@ -131,6 +131,11 @@ def check_and_handle_captcha(driver, context: str = "", max_attempts: int | None
                     logger.error(f"   ❌  Captcha wall-clock limit{tag}")
                     break
                 logger.info(f"   🔄  Captcha attempt {attempt}/{attempts}{tag}")
+                try:
+                    from run_control import touch
+                    touch(rid)   # solving a captcha is activity, not a hang
+                except Exception:
+                    pass
                 
                 solve_success = False
                 try:

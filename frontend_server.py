@@ -526,10 +526,11 @@ def _detach_run_log_handler(
 
 # ── Scrape job ────────────────────────────────────────────────
 # ── Auto-finish watchdog (Zillow) ────────────────────────────
-# If a run has scraped agents but makes no progress for this long (e.g. the
-# agent list ended and the browser is stuck waiting), finish it as completed
-# with the data collected so far instead of hanging until someone cancels.
-IDLE_FINISH_SECS = int(os.getenv("ZILLOW_IDLE_FINISH_SECS", "420"))
+# Safety net for a truly HUNG run (browser frozen, no activity at all). The
+# scraper sends a heartbeat (run_control.touch) on every profile attempt, page
+# and captcha try, so a run that is merely slow (captchas) is never cut off.
+# The real "end of list" is detected inside zillow_scraper, not here.
+IDLE_FINISH_SECS = int(os.getenv("ZILLOW_IDLE_FINISH_SECS", "900"))
 _idle_finished: set[str] = set()
 
 
@@ -547,37 +548,36 @@ def _run_file_name(run: dict | None, run_id: str) -> str:
 
 
 def _finish_idle_run(run_id: str) -> None:
-    """Mark a stalled run completed (partial data kept) and stop its browser."""
+    """End a hung run (partial data kept, downloadable) and stop its browser."""
     run = get_run(run_id)
     if not run or (run.get("status") or "").lower() not in {"queued", "running"}:
         return
     scraped = int(run.get("scraped_agents") or 0)
-    rs = run.get("range_start") or 1
-    re_ = run.get("range_end") or rs
     _idle_finished.add(run_id)
     update_run(
         run_id,
-        status="completed",
+        status="failed",
         file_name=_run_file_name(run, run_id) or None,
         error=(
-            f"List ended ({scraped} agents available). "
-            f"Requested range {rs}–{re_}. Finished automatically."
+            f"Stopped automatically: no activity for {IDLE_FINISH_SECS // 60} min "
+            f"({scraped} agents saved). Download the partial data or re-run."
         ),
         completed_at=datetime.now().isoformat(),
     )
     logging.warning(
-        "Run %s made no progress for %ss at %s agents — auto-completed",
+        "Run %s had no activity for %ss at %s agents — stopped",
         run_id, IDLE_FINISH_SECS, scraped,
     )
     try:
         from run_control import cancel_run as signal_cancel
         signal_cancel(run_id)  # unblocks the scraper thread by closing Chrome
     except Exception:
-        logging.exception("Could not stop browser for auto-completed run %s", run_id)
+        logging.exception("Could not stop browser for stopped run %s", run_id)
 
 
 def _start_idle_watchdog(run_id: str) -> threading.Event:
     import time
+    from run_control import last_activity
     stop = threading.Event()
 
     def _loop() -> None:
@@ -593,7 +593,8 @@ def _start_idle_watchdog(run_id: str) -> threading.Event:
                 continue
             if int(run.get("scraped_agents") or 0) <= 0:
                 continue  # nothing to save yet; the scraper has its own startup timeout
-            if time.time() - last_change >= IDLE_FINISH_SECS:
+            quiet_since = max(last_change, last_activity(run_id))
+            if time.time() - quiet_since >= IDLE_FINISH_SECS:
                 _finish_idle_run(run_id)
                 return
 

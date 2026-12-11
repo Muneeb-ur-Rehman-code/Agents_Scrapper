@@ -2,6 +2,7 @@ from __future__ import annotations
 """Cross-thread cancel + browser resource registry for parallel scrapes."""
 import logging
 import threading
+import time
 from typing import Any
 
 logger = logging.getLogger("AgentScraper")
@@ -11,11 +12,28 @@ _cancel_events: dict[str, threading.Event] = {}
 _resources: dict[str, Any] = {}
 
 
+_activity: dict[str, float] = {}
+
+
+def touch(run_id: str | None) -> None:
+    """Heartbeat: the scraper is still doing real work (opening profiles, solving captchas…)."""
+    if not run_id:
+        return
+    with _lock:
+        _activity[run_id] = time.time()
+
+
+def last_activity(run_id: str) -> float:
+    with _lock:
+        return _activity.get(run_id, 0.0)
+
+
 def begin_run(run_id: str) -> threading.Event:
     ev = threading.Event()
     with _lock:
         _cancel_events[run_id] = ev
         _resources.pop(run_id, None)
+        _activity[run_id] = time.time()
     return ev
 
 
@@ -23,6 +41,7 @@ def end_run(run_id: str) -> None:
     with _lock:
         _cancel_events.pop(run_id, None)
         _resources.pop(run_id, None)
+        _activity.pop(run_id, None)
 
 
 def bind_resource(run_id: str, resource: Any) -> None:

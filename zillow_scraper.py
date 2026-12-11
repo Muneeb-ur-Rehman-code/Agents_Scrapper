@@ -700,6 +700,7 @@ def scrape_selected_profiles(
             if not _recover_main():
                 return None
 
+            _heartbeat()
             logger.info(
                 f"   👤  [{idx}/{total}] {url} (attempt {attempt}/{_PROFILE_MAX_ATTEMPTS})"
             )
@@ -1316,6 +1317,15 @@ def _results_nav_present(driver) -> bool:
         return False
 
 
+def _heartbeat() -> None:
+    """Tell the server watchdog this run is alive (not hung)."""
+    try:
+        from run_control import touch
+        touch(getattr(config, "RUN_ID", None))
+    except Exception:
+        pass
+
+
 def _captcha_now(driver) -> bool:
     try:
         return bool(is_captcha_present(driver))
@@ -1853,6 +1863,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                 prev_loop_page = page
                 pagination_stuck = 0
 
+            _heartbeat()
             logger.info(f"\n{'─' * 55}")
             logger.info(
                 f"📑  Zillow Agent Page {page}  "
