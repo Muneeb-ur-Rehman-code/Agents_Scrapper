@@ -484,6 +484,54 @@ def _per_run_driver_executable(profile_dir: str, chrome_version: int) -> str:
     return dest
 
 
+def _apply_consistent_persona(driver) -> None:
+    """
+    The code already presents a Windows desktop (platform Win32, Intel WebGL) but
+    Chrome on the VPS still sent a Linux User-Agent / client hints. Make the
+    User-Agent, client hints and platform agree (and timezone, with a proxy).
+    """
+    try:
+        ver = str(driver.capabilities.get("browserVersion") or "150.0.0.0")
+        major = ver.split(".")[0]
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            f"(KHTML, like Gecko) Chrome/{major}.0.0.0 Safari/537.36"
+        )
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", {
+            "userAgent": ua,
+            "acceptLanguage": "en-US,en;q=0.9",
+            "platform": "Win32",
+            "userAgentMetadata": {
+                "brands": [
+                    {"brand": "Not.A/Brand", "version": "8"},
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Google Chrome", "version": major},
+                ],
+                "fullVersionList": [
+                    {"brand": "Not.A/Brand", "version": "8.0.0.0"},
+                    {"brand": "Chromium", "version": ver},
+                    {"brand": "Google Chrome", "version": ver},
+                ],
+                "platform": "Windows",
+                "platformVersion": "10.0.0",
+                "architecture": "x86",
+                "model": "",
+                "mobile": False,
+                "bitness": "64",
+                "wow64": False,
+            },
+        })
+    except Exception as e:
+        logger.warning("⚠️  Could not set consistent user-agent: %s", e)
+    if getattr(config, "ZILLOW_PROXY_SERVER", ""):
+        try:
+            driver.execute_cdp_cmd(
+                "Emulation.setTimezoneOverride", {"timezoneId": "America/New_York"}
+            )
+        except Exception as e:
+            logger.warning("⚠️  Could not set timezone: %s", e)
+
+
 def _build_driver_unlocked() -> uc.Chrome:
     """Internal: create Chrome after the build lock is held."""
 
@@ -527,7 +575,14 @@ def _build_driver_unlocked() -> uc.Chrome:
         opts.add_argument("--disable-popup-blocking")
         opts.add_argument("--ignore-certificate-errors")
         opts.add_argument("--lang=en-US,en;q=0.9")
-        opts.add_argument("--disable-gpu")
+        if sys.platform.startswith("linux"):
+            # No GPU on a VPS: use software WebGL so the browser still has WebGL
+            opts.add_argument("--use-gl=angle")
+            opts.add_argument("--use-angle=swiftshader")
+            opts.add_argument("--enable-unsafe-swiftshader")
+            opts.add_argument("--ignore-gpu-blocklist")
+        else:
+            opts.add_argument("--disable-gpu")
         # Lower RAM use on small VPS when several Chromes run together
         opts.add_argument("--disable-extensions")
         opts.add_argument("--disable-background-networking")
@@ -581,6 +636,9 @@ def _build_driver_unlocked() -> uc.Chrome:
                 window.chrome = { runtime: {}, loadTimes: function(){}, csi: function(){}, app: {} };
             """
         })
+
+        if sys.platform.startswith("linux"):
+            _apply_consistent_persona(driver)
 
         logger.info("✅  Driver ready (isolated chromedriver + display)")
         try:
