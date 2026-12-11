@@ -4,3 +4,4 @@ __pycache__/
 chrome_profile/
 scratch
 realtor_proxy.json
+zillow_proxy.txt

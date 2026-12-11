@@ -41,6 +41,23 @@ REALTOR_HEADLESS = (
 PROXY_SERVER = (os.getenv("PROXY_SERVER") or "").strip()  # e.g. http://user:pass@host:port
 # Realtor-only proxy (recommended on VPS — keeps Zillow on direct IP if unset)
 REALTOR_PROXY_SERVER = (os.getenv("REALTOR_PROXY_SERVER") or "").strip()
+
+
+def _load_zillow_proxy() -> str:
+    """Zillow-only proxy: env ZILLOW_PROXY_SERVER, else first line of zillow_proxy.txt
+    (kept out of git). Format: http://user:pass@host:port"""
+    val = (os.getenv("ZILLOW_PROXY_SERVER") or "").strip()
+    if val:
+        return val
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "zillow_proxy.txt")
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.readline().strip()
+    except OSError:
+        return ""
+
+
+ZILLOW_PROXY_SERVER = _load_zillow_proxy()
 WINDOW_WIDTH    = 1400
 WINDOW_HEIGHT   = 900
 RANDOM_SCROLL   = True

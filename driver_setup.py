@@ -239,6 +239,8 @@ def build_driver() -> uc.Chrome:
 # A second scrape running at the same time can't share it (Chrome locks the
 # profile), so it falls back to its own throw-away profile under runs/.
 _WARM_PROFILE_NAME = "zillow_warm"
+_PROXY_PROFILE_NAME = "zillow_warm_proxy"   # separate profile for runs through the proxy
+_zillow_fwd: dict = {}                       # run key -> LocalAuthProxy
 _warm_lock = threading.Lock()
 _warm_owner: str | None = None
 
@@ -269,6 +271,12 @@ def release_profile_for_run(run_id: str | None) -> None:
     with _warm_lock:
         if run_id and _warm_owner == str(run_id):
             _warm_owner = None
+    fwd = _zillow_fwd.pop(str(run_id or ""), None)
+    if fwd:
+        try:
+            fwd.stop()
+        except Exception:
+            pass
 
 
 def _profile_dir_for_run() -> str:
@@ -287,7 +295,10 @@ def _profile_dir_for_run() -> str:
             if _warm_owner in (None, rid):
                 first_claim = _warm_owner is None
                 _warm_owner = rid
-                warm = os.path.join(base, _WARM_PROFILE_NAME)
+                warm = os.path.join(
+                    base,
+                    _PROXY_PROFILE_NAME if config.ZILLOW_PROXY_SERVER else _WARM_PROFILE_NAME,
+                )
                 os.makedirs(warm, exist_ok=True)
                 if first_claim:
                     _clear_stale_profile_locks(warm)
@@ -497,6 +508,18 @@ def _build_driver_unlocked() -> uc.Chrome:
         opts = uc.ChromeOptions()
 
         opts.add_argument("--profile-directory=Default")
+
+        if config.ZILLOW_PROXY_SERVER:
+            from ip_settings import parse_proxy_parts
+            from local_auth_proxy import (
+                start_local_auth_proxy_from_parts, chrome_proxy_server_arg,
+            )
+            parts = parse_proxy_parts(config.ZILLOW_PROXY_SERVER)
+            fwd = start_local_auth_proxy_from_parts(parts)
+            if fwd:
+                _zillow_fwd[str(run_id or "")] = fwd
+            opts.add_argument(f"--proxy-server={chrome_proxy_server_arg(parts, fwd)}")
+            logger.info("🌐  Zillow traffic via proxy %s:%s", parts.get("host"), parts.get("port"))
         opts.add_argument("--disable-blink-features=AutomationControlled")
         opts.add_argument("--no-sandbox")
         opts.add_argument("--disable-dev-shm-usage")
