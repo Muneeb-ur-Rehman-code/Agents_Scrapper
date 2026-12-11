@@ -1382,6 +1382,15 @@ def _results_nav_present(driver) -> bool:
         return False
 
 
+def _run_control_last_activity(rid) -> float:
+    """Last heartbeat (captcha attempt, profile attempt, page) for this run."""
+    try:
+        import run_control
+        return float(run_control.last_activity(rid) or 0)
+    except Exception:
+        return 0.0
+
+
 def _heartbeat() -> None:
     """Tell the server watchdog this run is alive (not hung)."""
     try:
@@ -1837,6 +1846,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
     pagination_stuck = 0
     prev_loop_page = 1
 
+    results_ready_at = time.time()  # 0-agent timer starts here, not at run start
     logger.info(
         f"🎯  Target range: agents {range_start}–{range_end} "
         f"({expected_count} to collect)"
@@ -1882,7 +1892,10 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                 logger.info("📄  %s", stop_reason)
                 break
 
-            if total_scraped == 0 and time.time() > (startup_deadline + 30):
+            if total_scraped == 0 and (
+                time.time() > results_ready_at + 420
+                and time.time() > _run_control_last_activity(rid) + 240
+            ):
                 stop_reason = (
                     "Stuck with 0 agents for several minutes "
                     "(captcha or Zillow block). Cancel extras and run "
