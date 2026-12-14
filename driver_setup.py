@@ -523,6 +523,12 @@ def _apply_consistent_persona(driver) -> None:
         })
     except Exception as e:
         logger.warning("⚠️  Could not set consistent user-agent: %s", e)
+    # Xvfb has no window manager, so Chrome never gets window focus:
+    # document.hasFocus() is false, which a real browser never reports.
+    try:
+        driver.execute_cdp_cmd("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    except Exception as e:
+        logger.warning("⚠️  Could not enable focus emulation: %s", e)
     if getattr(config, "ZILLOW_PROXY_SERVER", ""):
         try:
             driver.execute_cdp_cmd(
