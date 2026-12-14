@@ -52,6 +52,14 @@ def bind_resource(run_id: str, resource: Any) -> None:
         _resources[run_id] = resource
 
 
+def get_resource(run_id: str | None):
+    """The browser currently bound to this run (may differ from the first one after a restart)."""
+    if not run_id:
+        return None
+    with _lock:
+        return _resources.get(run_id)
+
+
 def is_cancelled(run_id: str | None) -> bool:
     if not run_id:
         return False

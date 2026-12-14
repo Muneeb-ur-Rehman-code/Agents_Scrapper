@@ -1926,6 +1926,58 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
         if m:
             per_page = _zillow_agents_per_page(m)
 
+    browser_restarts = [0]
+    _MAX_BROWSER_RESTARTS = 3
+
+    def _browser_dead() -> bool:
+        try:
+            driver.current_url
+            return False
+        except Exception as exc:
+            return bool(is_dead_browser_error(exc))
+
+    def _restart_browser(page_no: int) -> bool:
+        """Chrome died mid-run: start a fresh one, wait a bit, go back to the page."""
+        nonlocal driver
+        if browser_restarts[0] >= _MAX_BROWSER_RESTARTS:
+            return False
+        browser_restarts[0] += 1
+        logger.warning(
+            "🔁  Chrome closed unexpectedly — restarting it (%s/%s)",
+            browser_restarts[0], _MAX_BROWSER_RESTARTS,
+        )
+        try:
+            driver.quit()
+        except Exception:
+            pass
+        try:
+            from driver_setup import build_driver, release_profile_for_run, run_display_context
+            from run_control import bind_resource, is_cancelled as _is_cancelled
+            release_profile_for_run(rid)
+            # cool-down, still counting as activity so the watchdog stays quiet
+            end = time.time() + random.uniform(45, 70)
+            while time.time() < end:
+                if _is_cancelled(rid):
+                    return False
+                _heartbeat()
+                time.sleep(5)
+            with run_display_context(rid):
+                new_driver = build_driver()
+            driver = new_driver
+            bind_resource(rid, new_driver)
+            ok, err = _open_results_and_cards()
+            if not ok:
+                logger.error("❌  Restarted Chrome could not open Zillow: %s", err)
+                return False
+            if page_no > 1:
+                _goto_page_via_url(driver, page_no)
+                wait_for_agent_cards(driver, retries=3)
+            logger.info("✅  Chrome restarted — continuing on page %s", page_no)
+            return True
+        except Exception as exc:
+            logger.error("❌  Could not restart Chrome: %s", exc)
+            return False
+
     try:
         while not stop_reason and total_scraped < expected_count:
             from run_control import is_cancelled
@@ -2129,8 +2181,11 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                     f"   🎯  {len(to_scrape)} agent(s) on this page fall inside the range"
                 )
                 remaining = list(to_scrape)
-                for page_pass in range(1, 3):
+                restarted_here = False
+                for page_pass in range(1, 4):
                     if not remaining:
+                        break
+                    if page_pass == 3 and not restarted_here:
                         break
                     if page_pass > 1:
                         logger.info(
@@ -2193,6 +2248,15 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                             pass
 
                     remaining = still_failed
+                    if remaining and not stop_reason and _browser_dead():
+                        if _restart_browser(page):
+                            restarted_here = True  # allows the extra 3rd pass
+                        else:
+                            stop_reason = (
+                                "Chrome closed during the run and could not be "
+                                "restarted — saved what was scraped so far."
+                            )
+                            break
                     if not remaining:
                         break
 

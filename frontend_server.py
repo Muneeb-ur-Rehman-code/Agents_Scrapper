@@ -786,6 +786,14 @@ def _run_scrape_job(
             except Exception:
                 pass
         try:
+            # After an automatic Chrome restart the live browser is a different one
+            from run_control import get_resource
+            live = get_resource(run_id)
+            if live is not None and live is not driver:
+                live.quit()
+        except Exception:
+            pass
+        try:
             from driver_setup import release_profile_for_run
             release_profile_for_run(run_id)   # warm Chrome profile is free again
         except Exception:
