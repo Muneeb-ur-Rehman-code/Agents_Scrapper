@@ -711,8 +711,10 @@ def scrape_selected_profiles(
                 w = max(int(size.get("width", 20)), 6)
                 h = max(int(size.get("height", 10)), 6)
                 ac = ActionChains(driver)
-                # drift over the page a little, then onto the link, pause, click
-                ac.move_by_offset(random.randint(-30, 30), random.randint(-20, 20)).pause(random.uniform(0.15, 0.4))
+                # drift near the link first, then onto it, pause, click
+                ac.move_to_element_with_offset(
+                    anchor, random.randint(-90, 90), random.randint(-60, 60)
+                ).pause(random.uniform(0.15, 0.4))
                 ac.move_to_element_with_offset(
                     anchor,
                     random.randint(-w // 3, w // 3),
