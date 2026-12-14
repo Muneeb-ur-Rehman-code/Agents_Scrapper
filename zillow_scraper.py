@@ -668,28 +668,65 @@ def scrape_selected_profiles(
             _recover_main()
 
     same_tab = [False]  # True while the current profile is open in the results tab
+    _agent_counter = [0]
 
     def _open_profile_same_tab(url: str) -> bool:
         """Click the agent's card link in the SAME tab (a real navigation with a
         referer, like a person clicking), instead of a fresh window.open tab."""
         try:
             key = url.split("?")[0].rstrip("/").lower()
-            clicked = driver.execute_script(
+            # Never click while the results page is still loading.
+            end_ready = time.time() + 25
+            while time.time() < end_ready:
+                try:
+                    if driver.execute_script("return document.readyState") == "complete" \
+                            and _results_visible(driver):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.6)
+            human_sleep(1.5, 3.0)
+            anchor = driver.execute_script(
                 """
                 const key = arguments[0];
                 for (const a of document.querySelectorAll("a[href*='/profile/']")) {
                     const h = (a.href || '').split('?')[0].replace(/\\/+$/, '').toLowerCase();
                     if (h === key) {
                         a.removeAttribute('target');
-                        a.scrollIntoView({block: 'center'});
-                        a.click();
-                        return true;
+                        a.scrollIntoView({block: 'center', behavior: 'smooth'});
+                        return a;
                     }
                 }
-                return false;
+                return null;
                 """,
                 key,
             )
+            if not anchor:
+                return False
+            human_sleep(1.0, 2.2)  # let the smooth scroll settle
+            clicked = False
+            try:
+                from selenium.webdriver import ActionChains
+                size = anchor.size or {}
+                w = max(int(size.get("width", 20)), 6)
+                h = max(int(size.get("height", 10)), 6)
+                ac = ActionChains(driver)
+                # drift over the page a little, then onto the link, pause, click
+                ac.move_by_offset(random.randint(-30, 30), random.randint(-20, 20)).pause(random.uniform(0.15, 0.4))
+                ac.move_to_element_with_offset(
+                    anchor,
+                    random.randint(-w // 3, w // 3),
+                    random.randint(-h // 3, h // 3),
+                ).pause(random.uniform(0.4, 1.1))
+                ac.click().perform()
+                clicked = True
+            except Exception as exc:
+                logger.info("   ℹ️  Real click failed (%s) — using page click", exc)
+                try:
+                    driver.execute_script("arguments[0].click();", anchor)
+                    clicked = True
+                except Exception:
+                    clicked = False
             if not clicked:
                 return False
             end = time.time() + 10
@@ -723,7 +760,12 @@ def scrape_selected_profiles(
     def _open_profile_tab(url: str) -> bool:
         same_tab[0] = False
         if _PROFILE_SAME_TAB:
-            human_sleep(2.0, 4.5)  # unhurried, human pacing between agents
+            # Unhurried, human pacing between agents; now and then a longer
+            # "got distracted" break so the rhythm is not machine-regular.
+            _agent_counter[0] += 1
+            human_sleep(7.0, 14.0)
+            if _agent_counter[0] % random.randint(4, 6) == 0:
+                human_sleep(18.0, 35.0)
             if _open_profile_same_tab(url):
                 return True
             if "/profile/" in (driver.current_url or ""):
@@ -780,7 +822,17 @@ def scrape_selected_profiles(
 
             try:
                 _wait_page_ready(driver, timeout=10)
-                deadline = attempt_start + _PROFILE_ATTEMPT_SECS
+                # Read the profile like a person: pause, small scroll, pause.
+                human_sleep(3.0, 6.0)
+                try:
+                    driver.execute_script(
+                        "window.scrollBy({top: arguments[0], behavior: 'smooth'});",
+                        random.randint(150, 450),
+                    )
+                except Exception:
+                    pass
+                human_sleep(1.5, 3.5)
+                deadline = time.time() + _PROFILE_ATTEMPT_SECS
 
                 while time.time() < deadline:
                     if is_captcha_present(driver):
