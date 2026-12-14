@@ -94,6 +94,10 @@ _GAP_MIN = float(os.getenv("ZILLOW_GAP_MIN", "4"))
 _GAP_MAX = float(os.getenv("ZILLOW_GAP_MAX", "9"))
 _LONG_BREAK_EVERY = int(os.getenv("ZILLOW_LONG_BREAK_EVERY", "8"))   # agents (0 = never)
 _ROTATE_EVERY = int(os.getenv("ZILLOW_ROTATE_EVERY", "0"))           # agents (0 = never)
+# If no agent was scraped for this many seconds, treat the browser as stuck:
+# hand the batch back so the run can refresh / restart Chrome and try again.
+_STUCK_SECS = int(os.getenv("ZILLOW_STUCK_SECS", "300"))
+_STUCK_SIGNAL = [False]
 
 
 def _agent_details_usable(data: dict | None) -> bool:
@@ -933,6 +937,7 @@ def scrape_selected_profiles(
 
     pending = list(urls)
 
+    batch_progress_at = time.time()
     for idx, url in enumerate(pending, 1):
         try:
             from run_control import is_cancelled
@@ -941,6 +946,17 @@ def scrape_selected_profiles(
                 break
         except Exception:
             pass
+
+        # Nothing scraped for a long time: stop here and let the run refresh/restart Chrome
+        if _STUCK_SECS and time.time() - batch_progress_at > _STUCK_SECS:
+            rest = pending[idx - 1:]
+            logger.warning(
+                "   ⏱️  No agent scraped for %ss — handing back %s for a browser refresh",
+                _STUCK_SECS, len(rest),
+            )
+            still_failed.extend(rest)
+            _STUCK_SIGNAL[0] = True
+            break
 
         # Captcha keeps beating us: stop hammering Zillow (it makes things worse)
         # and hand the rest back for a refresh + retry pass.
@@ -958,6 +974,7 @@ def scrape_selected_profiles(
         if details and _agent_details_usable(details):
             agents_data.append(details)
             seen_profile_urls.add(url)
+            batch_progress_at = time.time()
             if stop_after and len(agents_data) >= stop_after and idx < len(pending):
                 still_failed.extend(pending[idx:])
                 logger.info("   🔄  %s agents done — handing back %s for a fresh browser",
@@ -1940,6 +1957,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
             per_page = _zillow_agents_per_page(m)
 
     browser_restarts = [0]
+    stuck_restarts = [0]
     _MAX_BROWSER_RESTARTS = 3
 
     def _browser_dead() -> bool:
@@ -1949,7 +1967,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
         except Exception as exc:
             return bool(is_dead_browser_error(exc))
 
-    def _restart_browser(page_no: int, planned: bool = False) -> bool:
+    def _restart_browser(page_no: int, planned: bool = False, stuck: bool = False) -> bool:
         """Start a fresh Chrome and go back to the page (after a crash, or on purpose)."""
         nonlocal driver
         if not planned:
@@ -1960,6 +1978,8 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                 "🔁  Chrome closed unexpectedly — restarting it (%s/%s)",
                 browser_restarts[0], _MAX_BROWSER_RESTARTS,
             )
+        elif stuck:
+            logger.warning("⏱️  Run looks stuck — refreshing the browser")
         else:
             logger.info("🔄  Fresh browser after %s agents (planned)", _ROTATE_EVERY)
         try:
@@ -1971,7 +1991,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
             from run_control import bind_resource, is_cancelled as _is_cancelled
             release_profile_for_run(rid)
             # cool-down, still counting as activity so the watchdog stays quiet
-            end = time.time() + (random.uniform(6, 12) if planned else random.uniform(45, 70))
+            end = time.time() + (random.uniform(15, 25) if stuck else random.uniform(6, 12) if planned else random.uniform(45, 70))
             while time.time() < end:
                 if _is_cancelled(rid):
                     return False
@@ -2200,7 +2220,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                 restarted_here = False
                 just_rotated = False
                 since_rotate = 0
-                max_passes = 3 + (len(to_scrape) // _ROTATE_EVERY if _ROTATE_EVERY else 0)
+                max_passes = 6 + (len(to_scrape) // _ROTATE_EVERY if _ROTATE_EVERY else 0)
                 for page_pass in range(1, max_passes + 1):
                     if not remaining:
                         break
@@ -2270,6 +2290,30 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
 
                     remaining = still_failed
                     since_rotate += len(agents)
+                    if _STUCK_SIGNAL[0]:
+                        _STUCK_SIGNAL[0] = False
+                        if remaining and not stop_reason:
+                            stuck_restarts[0] += 1
+                            if stuck_restarts[0] <= 3:
+                                # step 1: a plain page refresh costs nothing; step 2: new Chrome
+                                if stuck_restarts[0] == 1 and not _browser_dead():
+                                    logger.warning("⏱️  Stuck — reloading page %s first", page)
+                                    try:
+                                        _goto_page_via_url(driver, page)
+                                        wait_for_agent_cards(driver, retries=3)
+                                        just_rotated = True
+                                        restarted_here = True
+                                    except Exception as exc:
+                                        logger.warning("⏱️  Reload failed (%s)", exc)
+                                elif _restart_browser(page, stuck=True):
+                                    restarted_here = True
+                                    just_rotated = True
+                            else:
+                                stop_reason = (
+                                    "Stuck repeatedly (no agents for several minutes after "
+                                    "refreshing) — saved what was scraped so far."
+                                )
+                                break
                     if (
                         _ROTATE_EVERY and remaining and not stop_reason
                         and since_rotate >= _ROTATE_EVERY and not _browser_dead()
