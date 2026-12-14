@@ -153,7 +153,7 @@ def check_and_handle_captcha(driver, context: str = "", max_attempts: int | None
                 else:
                     logger.warning(f"   ⚠️  Captcha hold attempt failed{tag}")
                 # Read "Please try again", then retry — like a person would
-                time.sleep(random.uniform(3.0, 6.0))
+                time.sleep(random.uniform(2.0, 4.0))
 
             logger.error(f"   ❌  Could not clear captcha{tag}")
             return True
@@ -386,7 +386,7 @@ def _do_hold(driver, sx: int, sy: int) -> bool:
     logger.info("      🖱️  Released")
 
     # Wait for the captcha to disappear (capped — don't hang forever)
-    return _poll_until_gone(driver, 12)
+    return _poll_until_gone(driver, 9)
 
 
 def _centre_hold(driver) -> bool:

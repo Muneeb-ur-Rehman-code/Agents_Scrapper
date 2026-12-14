@@ -89,6 +89,11 @@ def _touch_run_progress(
 _PROFILE_ATTEMPT_SECS = 30   # max wait per open attempt on profile tab
 _PROFILE_MAX_ATTEMPTS = 2    # close + reopen once, then skip agent
 _PROFILE_SAME_TAB = os.getenv("ZILLOW_PROFILE_SAME_TAB", "1") != "0"  # open profiles in the results tab
+# Pace between agents (seconds) and "fresh browser every N agents" (0 = off).
+_GAP_MIN = float(os.getenv("ZILLOW_GAP_MIN", "4"))
+_GAP_MAX = float(os.getenv("ZILLOW_GAP_MAX", "9"))
+_LONG_BREAK_EVERY = int(os.getenv("ZILLOW_LONG_BREAK_EVERY", "8"))   # agents (0 = never)
+_ROTATE_EVERY = int(os.getenv("ZILLOW_ROTATE_EVERY", "0"))           # agents (0 = never)
 
 
 def _agent_details_usable(data: dict | None) -> bool:
@@ -597,9 +602,12 @@ def scrape_selected_profiles(
     driver,
     urls: list[str],
     seen_profile_urls: set[str],
+    stop_after: int = 0,
 ) -> tuple[list[dict], list[str]]:
     """
     Open each profile in a new tab and scrape details.
+    With stop_after > 0, stop once that many agents were scraped and hand the
+    untouched rest back in still_failed (the caller can start a fresh browser).
     Returns (agents, still_failed_urls). Only successful URLs are marked seen.
     Caller should refresh the results page and retry still_failed before paginating.
     """
@@ -765,9 +773,9 @@ def scrape_selected_profiles(
             # Unhurried, human pacing between agents; now and then a longer
             # "got distracted" break so the rhythm is not machine-regular.
             _agent_counter[0] += 1
-            human_sleep(7.0, 14.0)
-            if _agent_counter[0] % random.randint(4, 6) == 0:
-                human_sleep(18.0, 35.0)
+            human_sleep(_GAP_MIN, _GAP_MAX)
+            if _LONG_BREAK_EVERY and _agent_counter[0] % _LONG_BREAK_EVERY == 0:
+                human_sleep(12.0, 22.0)
             if _open_profile_same_tab(url):
                 return True
             if "/profile/" in (driver.current_url or ""):
@@ -950,6 +958,11 @@ def scrape_selected_profiles(
         if details and _agent_details_usable(details):
             agents_data.append(details)
             seen_profile_urls.add(url)
+            if stop_after and len(agents_data) >= stop_after and idx < len(pending):
+                still_failed.extend(pending[idx:])
+                logger.info("   🔄  %s agents done — handing back %s for a fresh browser",
+                            len(agents_data), len(pending) - idx)
+                break
         else:
             seen_profile_urls.add(url)
             still_failed.append(url)
@@ -1936,16 +1949,19 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
         except Exception as exc:
             return bool(is_dead_browser_error(exc))
 
-    def _restart_browser(page_no: int) -> bool:
-        """Chrome died mid-run: start a fresh one, wait a bit, go back to the page."""
+    def _restart_browser(page_no: int, planned: bool = False) -> bool:
+        """Start a fresh Chrome and go back to the page (after a crash, or on purpose)."""
         nonlocal driver
-        if browser_restarts[0] >= _MAX_BROWSER_RESTARTS:
-            return False
-        browser_restarts[0] += 1
-        logger.warning(
-            "🔁  Chrome closed unexpectedly — restarting it (%s/%s)",
-            browser_restarts[0], _MAX_BROWSER_RESTARTS,
-        )
+        if not planned:
+            if browser_restarts[0] >= _MAX_BROWSER_RESTARTS:
+                return False
+            browser_restarts[0] += 1
+            logger.warning(
+                "🔁  Chrome closed unexpectedly — restarting it (%s/%s)",
+                browser_restarts[0], _MAX_BROWSER_RESTARTS,
+            )
+        else:
+            logger.info("🔄  Fresh browser after %s agents (planned)", _ROTATE_EVERY)
         try:
             driver.quit()
         except Exception:
@@ -1955,7 +1971,7 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
             from run_control import bind_resource, is_cancelled as _is_cancelled
             release_profile_for_run(rid)
             # cool-down, still counting as activity so the watchdog stays quiet
-            end = time.time() + random.uniform(45, 70)
+            end = time.time() + (random.uniform(6, 12) if planned else random.uniform(45, 70))
             while time.time() < end:
                 if _is_cancelled(rid):
                     return False
@@ -2182,12 +2198,15 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                 )
                 remaining = list(to_scrape)
                 restarted_here = False
-                for page_pass in range(1, 4):
+                just_rotated = False
+                since_rotate = 0
+                max_passes = 3 + (len(to_scrape) // _ROTATE_EVERY if _ROTATE_EVERY else 0)
+                for page_pass in range(1, max_passes + 1):
                     if not remaining:
                         break
-                    if page_pass == 3 and not restarted_here:
+                    if page_pass >= 3 and not restarted_here:
                         break
-                    if page_pass > 1:
+                    if page_pass > 1 and not just_rotated:
                         logger.info(
                             "   🔄  Page %s pass %s/2 — refresh & retry %s profile(s)",
                             page, page_pass, len(remaining),
@@ -2208,7 +2227,9 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                     try:
                         agents, still_failed = scrape_selected_profiles(
                             driver, remaining, seen_profile_urls,
+                            stop_after=_ROTATE_EVERY,
                         )
+                        just_rotated = False
                     except Exception as e:
                         if is_dead_browser_error(e):
                             stop_reason = humanize_browser_error(e)
@@ -2248,6 +2269,15 @@ def run_zillow(driver, run_id: str | None = None) -> dict:
                             pass
 
                     remaining = still_failed
+                    since_rotate += len(agents)
+                    if (
+                        _ROTATE_EVERY and remaining and not stop_reason
+                        and since_rotate >= _ROTATE_EVERY and not _browser_dead()
+                    ):
+                        if _restart_browser(page, planned=True):
+                            restarted_here = True
+                            just_rotated = True
+                            since_rotate = 0
                     if remaining and not stop_reason and _browser_dead():
                         if _restart_browser(page):
                             restarted_here = True  # allows the extra 3rd pass
